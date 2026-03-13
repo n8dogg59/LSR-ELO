@@ -42,11 +42,17 @@ export type EloRow = {
   ties: number;
 
   // Explainability (debug/trust)
-  sos_median: number;   // median of opponents' FINAL ratings (retrospective)
-  sos_top3: number;     // average of top 3 opponents' final ratings
-  wae: number;          // wins above expectation (sum of (S-E))
-  wae_per_match: number;
-  quality_wins: number; // wins vs opponents in top 25% of pool at match time
+ sos_median: number;      // median opponent rating at match time
+sos_top3: number;        // avg of 3 strongest opponents faced at match time
+sos_bottom3: number;     // avg of 3 weakest opponents faced at match time
+sos_loss_median: number; // median rating of teams you lost to at match time
+
+wae: number;
+wae_per_match: number;
+quality_wins: number;
+
+bad_loss_score: number;
+weak_schedule_score: number;
 
   // Final sort key (what you rank by)
   ranking_score: number;
@@ -85,7 +91,10 @@ function ageBucketFromCode(code: string): string {
 function saturdayOfMatch(matchDateISO: string): string {
   const d = new Date(`${matchDateISO}T00:00:00Z`);
   const day = d.getUTCDay(); // 0=Sun ... 6=Sat
-  const diff = 6 - day;      // shift to Saturday
+
+  // Sunday belongs to the same tournament weekend as the previous Saturday.
+  const diff = day === 0 ? -1 : 6 - day;
+
   const sat = new Date(d.getTime() + diff * 24 * 60 * 60 * 1000);
 
   const yyyy = sat.getUTCFullYear();
@@ -111,14 +120,18 @@ function getDivisionWeight(letter: string): number {
 // ---------------------------------------------------------------------------
 // Matches older than halfLifeDays count half as much.
 // This helps because teams improve (or regress) over time.
-function recencyWeight(matchDateISO: string, halfLifeDays: number): number {
+function recencyWeight(
+  matchDateISO: string,
+  recencyDecayDays: number,
+  anchorTime: number,
+  recencyDecayTarget: number
+): number {
   const msPerDay = 86400000;
-  const now = Date.now();
   const d = new Date(`${matchDateISO}T00:00:00Z`).getTime();
   if (Number.isNaN(d)) return 1.0;
 
-  const daysAgo = Math.max(0, Math.floor((now - d) / msPerDay));
-  return Math.pow(0.5, daysAgo / halfLifeDays);
+  const daysAgo = Math.max(0, Math.floor((anchorTime - d) / msPerDay));
+  return Math.pow(recencyDecayTarget, daysAgo / recencyDecayDays);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +171,11 @@ function median(nums: number[]): number {
   return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
 }
 
+function average(nums: number[]): number {
+  if (!nums.length) return BASE;
+  return nums.reduce((sum, n) => sum + n, 0) / nums.length;
+}
+
 // ---------------------------------------------------------------------------
 // Percentile helper
 // ---------------------------------------------------------------------------
@@ -189,8 +207,16 @@ type TeamStats = {
   wae: number;
   oppCodes: string[];
   oppCodesWon: string[];
+  oppRatingsAtMatch: number[];
+  oppRatingsWonAtMatch: number[];
+  oppRatingsLostToAtMatch: number[];
+
   qualityWins: number;
-  weightedMatches: number;
+  badLossScore: number;
+  weakScheduleScore: number;
+
+  weightedMatches: number; // true evidence/confidence
+  eventWeightSum: number;  // wBase only, for schedule-quality style logic
 };
 
 // ---------------------------------------------------------------------------
@@ -199,8 +225,9 @@ type TeamStats = {
 // Everything is adjustable. Defaults are chosen to be sensible starting points.
 export type EloOpts = {
   // Recency / conservative
-  halfLifeDays?: number;              // default 60
-  conservativeMultiplier?: number;    // default 1.0 (affects conservative_rating)
+  recencyDecayDays?: number;          // default 60
+recencyDecayTarget?: number;        // default 0.75 => after recencyDecayDays, weight is 75%
+conservativeMultiplier?: number;    // default 1.0 (affects conservative_rating)
 
   // Field strength weight (tournament difficulty inference)
   knownMinMatches?: number;           // default 6 (team is "known" after this many matches)
@@ -234,8 +261,9 @@ export type EloOpts = {
 // - uncertainty: map team -> uncertainty value
 function runEloPool(matches: DedupedMatch[], k: number, ctx?: WeeklyContext, opts?: EloOpts, resultsEventEntrants?: Map<string, Set<string>>) {
   // Defaults
-  const halfLifeDays = opts?.halfLifeDays ?? 60;
-  const conservativeMultiplier = opts?.conservativeMultiplier ?? 1.0;
+  const recencyDecayDays = opts?.recencyDecayDays ?? 60;
+const recencyDecayTarget = opts?.recencyDecayTarget ?? 0.75;
+const conservativeMultiplier = opts?.conservativeMultiplier ?? 1.0;
 
   const knownMinMatches = opts?.knownMinMatches ?? 6;
   const minKnownEntrants = opts?.minKnownEntrants ?? 6;
@@ -258,15 +286,21 @@ function runEloPool(matches: DedupedMatch[], k: number, ctx?: WeeklyContext, opt
     if (!stats.has(code)) {
       stats.set(code, {
         name,
-        matches: 0,
-        wins: 0,
-        losses: 0,
-        ties: 0,
-        wae: 0,
-        oppCodes: [],
-        oppCodesWon: [],
-        qualityWins: 0,
-        weightedMatches: 0,
+  matches: 0,
+  wins: 0,
+  losses: 0,
+  ties: 0,
+  wae: 0,
+  oppCodes: [],
+  oppCodesWon: [],
+  oppRatingsAtMatch: [],
+  oppRatingsWonAtMatch: [],
+  oppRatingsLostToAtMatch: [],
+  qualityWins: 0,
+  badLossScore: 0,
+  weakScheduleScore: 0,
+  weightedMatches: 0,
+  eventWeightSum: 0,
       });
     }
   };
@@ -302,15 +336,17 @@ function runEloPool(matches: DedupedMatch[], k: number, ctx?: WeeklyContext, opt
   // If very few known entrants relative to field size, the event is likely
   // developmental / early season. Downweight proportionally to how unknown the field is.
   const knownFraction = knownRatings.length / Math.max(1, allEntrantCount);
-  if (knownRatings.length < minKnownEntrants) {
-    // Scale from 0.5 (fully unknown field) to 1.0 (approaching threshold)
-    return 0.5 + 0.5 * knownFraction;
-  }
+ if (knownRatings.length < minKnownEntrants) {
+  return clamp(0.85 + 0.15 * knownFraction, 0.85, 1.0);
+}
 
   const fieldStrength = median(knownRatings);
   return clamp(1.0 + (fieldStrength - BASE) / 800, 0.90, 1.15);
 }
 
+const anchorTime = Math.max(
+  ...matches.map(m => new Date(`${m.match_date}T00:00:00Z`).getTime()).filter(Number.isFinite)
+);
   // Main loop: apply each match as an Elo update
   for (const m of ordered) {
     // Deduper already removed forfeits/unknowns from matches_for_elo,
@@ -353,7 +389,12 @@ function runEloPool(matches: DedupedMatch[], k: number, ctx?: WeeklyContext, opt
     const ageBucket = ageBucketFromCode(aCode);
 
     // Extra match weights that apply to ALL matches:
-const wRecency = recencyWeight(m.match_date, halfLifeDays);
+const wRecency = recencyWeight(
+  m.match_date,
+  recencyDecayDays,
+  anchorTime,
+  recencyDecayTarget
+);
 
 // ------------------------------------------------------------
 // Base event weight (division OR tournament)
@@ -429,11 +470,15 @@ pairCount.set(pairKey, prevCount + 1);
     // ------------------------------------------------------------
     // Strength of schedule: store opponent rating at match time (pre-update)
     aS.oppCodes.push(bCode);
-    bS.oppCodes.push(aCode);
+bS.oppCodes.push(aCode);
 
-    // Only track for sos_top3 if you actually beat them
+aS.oppRatingsAtMatch.push(rb);
+bS.oppRatingsAtMatch.push(ra);
+
 if (m.result === "WIN") {
   aS.oppCodesWon.push(bCode);
+  aS.oppRatingsWonAtMatch.push(rb);
+  bS.oppRatingsLostToAtMatch.push(ra);
 }
 
     // Wins above expectation: accumulate (actual - expected)
@@ -450,8 +495,14 @@ bS.wae += wNormalized * (sb - eb);
     // ------------------------------------------------------------
     aS.matches += 1;
     bS.matches += 1;
-    aS.weightedMatches += wBase;
-    bS.weightedMatches += wBase;
+    const effectiveWeightForA = wBase * wRecency * wRepeat * wOppForA;
+const effectiveWeightForB = wBase * wRecency * wRepeat * wOppForB;
+
+aS.eventWeightSum += wBase;
+bS.eventWeightSum += wBase;
+
+aS.weightedMatches += effectiveWeightForA;
+bS.weightedMatches += effectiveWeightForB;
 
     if (m.result === "WIN") {
       aS.wins += 1;
@@ -469,32 +520,45 @@ bS.wae += wNormalized * (sb - eb);
   // look up each opponent's final rating. This correctly distinguishes
   // between opponents that finished strong vs those that stayed near 1500
   // because they only played developmental events all season.
-  const sosFinal = new Map<string, { median: number; top3: number }>();
- 
-  for (const [code, s] of stats.entries()) {
-    const finalOppRatings = s.oppCodes.map(opp => rating.get(opp) ?? BASE);
- 
-    const sosMedianVal = median(finalOppRatings);
- 
-    // Top 3: average of the 3 highest-rated opponents faced (by final rating).
-    // Rewards teams that faced elite competition at least a few times,
-    // rather than averaging it away against many weak opponents.
-    const wonOppRatings = s.oppCodesWon.map(opp => rating.get(opp) ?? BASE);
-    const sorted = [...wonOppRatings].sort((a, b) => b - a);
-    const top3 = sorted.slice(0, 3);
-    const sosTop3Val = top3.length
-      ? top3.reduce((acc, v) => acc + v, 0) / top3.length
-      : BASE;
- 
-    sosFinal.set(code, { median: sosMedianVal, top3: sosTop3Val });
-  }
+  const sosAtMatch = new Map<string, { median: number; top3: number; bottom3: number; lossMedian: number }>();
 
-  const finalRatings = Array.from(rating.values());
-  const finalQualityThreshold = percentile(finalRatings, qualityWinPercentile);
-  for (const s of stats.values()) {
-  s.qualityWins = s.oppCodesWon.filter(
-    opp => (rating.get(opp) ?? BASE) >= finalQualityThreshold
-  ).length;
+for (const [code, s] of stats.entries()) {
+  const opp = s.oppRatingsAtMatch.length ? [...s.oppRatingsAtMatch] : [BASE];
+  const sortedAsc = [...opp].sort((a, b) => a - b);
+  const sortedDesc = [...opp].sort((a, b) => b - a);
+
+  const sosMedianVal = median(opp);
+  const sosTop3Val = average(sortedDesc.slice(0, 3));
+  const sosBottom3Val = average(sortedAsc.slice(0, 3));
+  const sosLossMedianVal = s.oppRatingsLostToAtMatch.length
+    ? median(s.oppRatingsLostToAtMatch)
+    : BASE;
+
+  sosAtMatch.set(code, {
+    median: sosMedianVal,
+    top3: sosTop3Val,
+    bottom3: sosBottom3Val,
+    lossMedian: sosLossMedianVal,
+  });
+
+  // How soft was the weakest part of the schedule?
+  s.weakScheduleScore = Math.max(0, (BASE - sosBottom3Val) / 10);
+
+  // Penalize losses to weak teams, based on match-time opponent strength
+  s.badLossScore = s.oppRatingsLostToAtMatch.reduce((sum, oppRating) => {
+    if (oppRating >= BASE) return sum;
+    return sum + Math.pow((BASE - oppRating) / 25, 1.35);
+  }, 0);
+}
+
+  const wonOppRatingsPool = Array.from(stats.values()).flatMap(s => s.oppRatingsWonAtMatch);
+const qualityThreshold = percentile(
+  wonOppRatingsPool.length ? wonOppRatingsPool : [BASE],
+  qualityWinPercentile
+);
+
+for (const s of stats.values()) {
+  s.qualityWins = s.oppRatingsWonAtMatch.filter(r => r >= qualityThreshold).length;
 }
 
   // Build conservative ratings after processing all matches.
@@ -509,7 +573,7 @@ bS.wae += wNormalized * (sb - eb);
   conservative.set(code, (rating.get(code) ?? BASE) - conservativeMultiplier * uWeighted);
 }
 
-  return { rating, stats, conservative, uncertainty, sosFinal };
+  return { rating, stats, conservative, uncertainty, sosAtMatch };
 }
 
 // ---------------------------------------------------------------------------
@@ -552,8 +616,8 @@ export function runEloByAge(
   const qualityWinWeight = opts?.scoreQualityWinWeight ?? 10;
 
   for (const [age, poolMatches] of pools.entries()) {
-    const { rating, stats, conservative, uncertainty, sosFinal } =
-      runEloPool(poolMatches, k, ctx, opts, resultsEventEntrants);
+    const { rating, stats, conservative, uncertainty, sosAtMatch } =
+  runEloPool(poolMatches, k, ctx, opts, resultsEventEntrants);
  
     const rows: Omit<EloRow, "rank">[] = [];
  
@@ -562,7 +626,12 @@ export function runEloByAge(
       const c = conservative.get(code) ?? r;
       const u = uncertainty.get(code) ?? 0;
  
-      const sos = sosFinal.get(code) ?? { median: BASE, top3: BASE };
+      const sos = sosAtMatch.get(code) ?? {
+  median: BASE,
+  top3: BASE,
+  bottom3: BASE,
+  lossMedian: BASE,
+};
       const waePerMatch = s.matches ? s.wae / s.matches : 0;
  
       // ranking_score components:
@@ -573,21 +642,34 @@ export function runEloByAge(
       // - quality wins: wins against top-25% opponents at match time
       const winRate = s.matches ? s.wins / s.matches : 0.5;
 const wmConfidence = Math.min(1, s.weightedMatches / 15);
-const winRatePenalty = winRate < 0.5
-  ? (winRate - 0.5) * 300 * wmConfidence
-  : 0;
 
-const schedQuality = s.weightedMatches / Math.max(1, s.matches);
+const lossPenaltyScale = 500;
+const winRatePenalty =
+  winRate < 0.5
+    ? (winRate - 0.5) * lossPenaltyScale * (0.5 + 0.5 * wmConfidence)
+    : 0;
+
+// This is now back in the intended range because it uses wBase only
+const schedQuality = s.eventWeightSum / Math.max(1, s.matches);
 const schedQualityPenalty = Math.min(0, schedQuality - 0.7) * 300;
+
+const badLossWeight = 22;
+const weakScheduleWeight = 18;
+const sosBottomWeight = 0.35;
+const sosLossWeight = 0.35;
 
 const rankingScore =
   c +
   waePerMatchWeight * waePerMatch +
   sosMedianWeight * (sos.median - BASE) +
   sosTop3Weight * (sos.top3 - BASE) +
+  sosBottomWeight * (sos.bottom3 - BASE) +
+  sosLossWeight * (sos.lossMedian - BASE) +
   qualityWinWeight * s.qualityWins +
-  winRatePenalty + 
-  schedQualityPenalty;
+  winRatePenalty +
+  schedQualityPenalty -
+  badLossWeight * s.badLossScore -
+  weakScheduleWeight * s.weakScheduleScore;
     
       rows.push({
         age_group: age,
@@ -604,10 +686,14 @@ const rankingScore =
         ties: s.ties,
  
         sos_median: Math.round(sos.median),
-        sos_top3: Math.round(sos.top3),
-        wae: Math.round(s.wae * 100) / 100,
-        wae_per_match: Math.round(waePerMatch * 1000) / 1000,
-        quality_wins: s.qualityWins,
+sos_top3: Math.round(sos.top3),
+sos_bottom3: Math.round(sos.bottom3),
+sos_loss_median: Math.round(sos.lossMedian),
+wae: Math.round(s.wae * 100) / 100,
+wae_per_match: Math.round(waePerMatch * 1000) / 1000,
+quality_wins: s.qualityWins,
+bad_loss_score: Math.round(s.badLossScore * 100) / 100,
+weak_schedule_score: Math.round(s.weakScheduleScore * 100) / 100,
  
         ranking_score: Math.round(rankingScore),
         weighted_matches: Math.round(s.weightedMatches * 10) / 10
