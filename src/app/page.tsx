@@ -69,7 +69,7 @@ const DEFAULTS = {
   recencyDecayTarget: 0.75,
   conservativeMultiplier: 1.25,
   knownMinMatches: 6,
-  minKnownEntrants: 6,
+  minKnownFraction: .3,
   repeatOpponentCapAfter: 3,
   repeatOpponentMultiplier: 0.5,
   scoreWaePerMatchWeight: 20,
@@ -143,7 +143,7 @@ export default function Home() {
         recencyDecayTarget: settings.recencyDecayTarget,
         conservativeMultiplier: settings.conservativeMultiplier,
         knownMinMatches: settings.knownMinMatches,
-        minKnownEntrants: settings.minKnownEntrants,
+        minKnownFraction: settings.minKnownFraction,
         repeatOpponentCapAfter: settings.repeatOpponentCapAfter,
         repeatOpponentMultiplier: settings.repeatOpponentMultiplier,
         scoreWaePerMatchWeight: settings.scoreWaePerMatchWeight,
@@ -353,11 +353,11 @@ export default function Home() {
                     min={1} max={20}
                   />
                   <NumField
-                    label="Min Known Entrants"
-                    hint="Minimum known teams before inferring field strength"
-                    value={settings.minKnownEntrants}
-                    onChange={(v) => set("minKnownEntrants", v)}
-                    min={1} max={20}
+                    label="Min Known Fraction"
+                    hint="Fraction of entrants that must be 'known' before inferring field strength (e.g. 0.3 = 30%)"
+                    value={settings.minKnownFraction}
+                    onChange={(v) => set("minKnownFraction", v)}
+                    min={0} max={1} step={0.05}
                   />
 
                   <SectionLabel>Repeat Opponent Cap</SectionLabel>
